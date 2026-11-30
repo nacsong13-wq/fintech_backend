@@ -1,15 +1,24 @@
 import os
 import random
-from typing import Optional, List
-from fastapi import FastAPI, HTTPException, status
+from typing import Optional, List, Dict, Any
+from fastapi import FastAPI, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from passlib.context import CryptContext
 from supabase import create_client, Client
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
+from sqlalchemy.orm import Session
 import requests
 from bs4 import BeautifulSoup
 import urllib3
+
+from database import get_db, engine
+from ledger_service import (
+    procesar_recarga_pasarela,
+    transferir_saldo_interno,
+    solicitar_retiro,
+    resolver_retiro,
+)
 
 # Desactivar advertencias de SSL para las peticiones al BCV
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -29,23 +38,10 @@ pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 SUPABASE_URL = os.getenv("SUPABASE_URL", "")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY", "")
 
-DB_USER = os.getenv("user", "")
-DB_PASSWORD = os.getenv("password", "")
-DB_HOST = os.getenv("host", "")
-DB_PORT = os.getenv("port", "5432")
-DB_NAME = os.getenv("dbname", "postgres")
-
-supabase: Client = None
+supabase: Optional[Client] = None
 if SUPABASE_URL and SUPABASE_KEY:
     supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-DATABASE_URL = f"postgresql://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
-engine = None
-if DB_USER and DB_PASSWORD and DB_HOST:
-    try:
-        engine = create_engine(DATABASE_URL)
-    except Exception as e:
-        print(f"Error al inicializar el engine de SQLAlchemy: {e}")
 
 class RegisterRequest(BaseModel):
     nombre: str
@@ -56,9 +52,11 @@ class RegisterRequest(BaseModel):
     username: str
     password: str
 
+
 class LoginRequest(BaseModel):
     username: str
     password: str
+
 
 class TarjetaDataResponse(BaseModel):
     id: int
@@ -67,6 +65,7 @@ class TarjetaDataResponse(BaseModel):
     fecha_exp: str
     nfc_habilitado: bool = True
     compras_web_habilitadas: bool = True
+
 
 class LoginResponse(BaseModel):
     token: Optional[str] = None
@@ -77,24 +76,61 @@ class LoginResponse(BaseModel):
     celular: Optional[str] = None
     numero_cuenta: Optional[str] = None
     saldo_disponible: Optional[float] = 0.0
+    saldo_bloqueado: Optional[float] = 0.0
     tarjetas: Optional[List[TarjetaDataResponse]] = []
+
 
 class RegisterResponse(BaseModel):
     success: bool
     message: str
     numero_cuenta: Optional[str] = None
 
+
 class TasasBcvResponseModel(BaseModel):
     dolar: float
     euro: float
     fecha: Optional[str] = ""
 
+
+class RecargaWebhookRequest(BaseModel):
+    referencia: str
+    cedula: str
+    telefono: str
+    monto: float
+    descripcion: Optional[str] = None
+    payload_crudo: Optional[Dict[str, Any]] = None
+
+
+class TransferenciaInternaRequest(BaseModel):
+    referencia: str
+    usuario_origen_id: int
+    usuario_destino_id: int
+    monto: float
+    tipo: str = "TRANSFERENCIA"
+    descripcion: Optional[str] = None
+
+
+class SolicitudRetiroRequest(BaseModel):
+    referencia: str
+    usuario_id: int
+    monto: float
+    descripcion: Optional[str] = None
+
+
+class ResolucionRetiroRequest(BaseModel):
+    referencia: str
+    aprobado: bool
+    motivo: Optional[str] = None
+
+
 def generar_numero_cuenta() -> str:
     sufijo = "".join([str(random.randint(0, 9)) for _ in range(8)])
     return f"0185-{sufijo[:4]}-{sufijo[4:]}"
 
+
 def hash_password(password: str) -> str:
     return pwd_context.hash(password)
+
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     try:
@@ -104,9 +140,11 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     except Exception:
         return plain_password == hashed_password
 
+
 @app.get("/")
 def read_root():
     return {"status": "online", "message": "API Fintech operando correctamente con SQLAlchemy"}
+
 
 @app.get("/api/test-db")
 def test_db_connection():
@@ -119,13 +157,14 @@ def test_db_connection():
         return {
             "status": "success",
             "message": "¡Comunicación exitosa con PostgreSQL usando SQLAlchemy!",
-            "registros_encontrados": rows
+            "registros_encontrados": rows,
         }
     except Exception as e:
         return {
             "status": "error",
-            "message": f"Error al consultar la base de datos: {str(e)}"
+            "message": f"Error al consultar la base de datos: {str(e)}",
         }
+
 
 @app.get("/api/tasas-bcv", response_model=TasasBcvResponseModel)
 def obtener_tasas_bcv():
@@ -136,8 +175,7 @@ def obtener_tasas_bcv():
     fecha_val = ""
 
     def limpiar_monto_bcv(texto: str) -> float:
-        # Elimina separadores de miles (.) y convierte la coma decimal (,) en punto (.)
-        limpio = texto.strip().replace('.', '').replace(',', '.')
+        limpio = texto.strip().replace(".", "").replace(",", ".")
         return float(limpio)
 
     try:
@@ -146,24 +184,21 @@ def obtener_tasas_bcv():
         }
         response = requests.get(url, headers=headers, timeout=10, verify=False)
         if response.status_code == 200:
-            soup = BeautifulSoup(response.text, 'html.parser')
+            soup = BeautifulSoup(response.text, "html.parser")
 
-            # Extraer Dólar
-            div_dolar = soup.find('div', id='dolar')
+            div_dolar = soup.find("div", id="dolar")
             if div_dolar:
-                strong_dolar = div_dolar.find('strong')
+                strong_dolar = div_dolar.find("strong")
                 if strong_dolar:
                     dolar_val = limpiar_monto_bcv(strong_dolar.text)
 
-            # Extraer Euro
-            div_euro = soup.find('div', id='euro')
+            div_euro = soup.find("div", id="euro")
             if div_euro:
-                strong_euro = div_euro.find('strong')
+                strong_euro = div_euro.find("strong")
                 if strong_euro:
                     euro_val = limpiar_monto_bcv(strong_euro.text)
 
-            # Extraer Fecha
-            div_fecha = soup.find('span', class_='date-display-single')
+            div_fecha = soup.find("span", class_="date-display-single")
             if div_fecha:
                 fecha_val = div_fecha.text.strip()
 
@@ -173,83 +208,89 @@ def obtener_tasas_bcv():
     return {
         "dolar": dolar_val,
         "euro": euro_val,
-        "fecha": fecha_val
+        "fecha": fecha_val,
     }
+
 
 def logica_registro(user: RegisterRequest):
     if not engine:
         raise HTTPException(status_code=500, detail="Base de datos no conectada.")
-    
+
     with engine.connect() as connection:
         check_user = connection.execute(
             text("SELECT id FROM usuarios WHERE username = :username"),
-            {"username": user.username}
+            {"username": user.username},
         ).fetchone()
-        
+
         if check_user:
             raise HTTPException(status_code=400, detail="El nombre de usuario ya se encuentra registrado.")
-        
+
         check_email = connection.execute(
             text("SELECT id FROM usuarios WHERE correo = :correo"),
-            {"correo": user.correo}
+            {"correo": user.correo},
         ).fetchone()
-        
+
         if check_email:
             raise HTTPException(status_code=400, detail="El correo electrónico ya se encuentra registrado.")
-        
+
         nuevo_numero_cuenta = generar_numero_cuenta()
         hashed_pwd = hash_password(user.password)
-        
+
         partes_cedula = user.cedula.split("-")
         tipo_doc = partes_cedula[0] if len(partes_cedula) > 1 else "V"
         num_doc = partes_cedula[1] if len(partes_cedula) > 1 else user.cedula
-        
+
         insert_query = text("""
-            INSERT INTO usuarios (nombre, apellido, correo, tipo_documento, numero_documento, celular, username, password_hash, numero_cuenta, saldo_disponible, verificado)
-            VALUES (:nombre, :apellido, :correo, :tipo_doc, :num_doc, :celular, :username, :password_hash, :numero_cuenta, :saldo_disponible, :verificado)
+            INSERT INTO usuarios (nombre, apellido, correo, tipo_documento, numero_documento, celular, username, password_hash, numero_cuenta, saldo_disponible, saldo_bloqueado, verificado)
+            VALUES (:nombre, :apellido, :correo, :tipo_doc, :num_doc, :celular, :username, :password_hash, :numero_cuenta, :saldo_disponible, :saldo_bloqueado, :verificado)
         """)
-        
-        connection.execute(insert_query, {
-            "nombre": user.nombre,
-            "apellido": user.apellido,
-            "correo": user.correo,
-            "tipo_doc": tipo_doc,
-            "num_doc": num_doc,
-            "celular": user.celular or "",
-            "username": user.username,
-            "password_hash": hashed_pwd,
-            "numero_cuenta": nuevo_numero_cuenta,
-            "saldo_disponible": 0.0,
-            "verificado": False
-        })
+
+        connection.execute(
+            insert_query,
+            {
+                "nombre": user.nombre,
+                "apellido": user.apellido,
+                "correo": user.correo,
+                "tipo_doc": tipo_doc,
+                "num_doc": num_doc,
+                "celular": user.celular or "",
+                "username": user.username,
+                "password_hash": hashed_pwd,
+                "numero_cuenta": nuevo_numero_cuenta,
+                "saldo_disponible": 0.0,
+                "saldo_bloqueado": 0.0,
+                "verificado": False,
+            },
+        )
         connection.commit()
-        
+
     return RegisterResponse(
         success=True,
         message="Usuario registrado exitosamente.",
-        numero_cuenta=nuevo_numero_cuenta
+        numero_cuenta=nuevo_numero_cuenta,
     )
+
 
 def logica_login(credenciales: LoginRequest):
     if not engine:
         raise HTTPException(status_code=500, detail="Base de datos no conectada.")
-    
+
     with engine.connect() as connection:
         query = text("""
-            SELECT id, nombre, username, password_hash, numero_documento, celular, numero_cuenta, saldo_disponible 
-            FROM usuarios 
+            SELECT id, nombre, username, password_hash, numero_documento, celular, numero_cuenta, saldo_disponible, saldo_bloqueado
+            FROM usuarios
             WHERE username = :username
         """)
         result = connection.execute(query, {"username": credenciales.username}).fetchone()
-        
+
         if not result:
             raise HTTPException(status_code=400, detail="Usuario o contraseña incorrectos.")
-        
+
         user_dict = dict(result._mapping)
-        
+
         if not verify_password(credenciales.password, user_dict["password_hash"]):
             raise HTTPException(status_code=400, detail="Usuario o contraseña incorrectos.")
-        
+
         return LoginResponse(
             token="fake-jwt-token-active",
             message="Login exitoso",
@@ -259,21 +300,73 @@ def logica_login(credenciales: LoginRequest):
             celular=user_dict.get("celular"),
             numero_cuenta=user_dict.get("numero_cuenta"),
             saldo_disponible=float(user_dict.get("saldo_disponible") or 0.0),
-            tarjetas=[]
+            saldo_bloqueado=float(user_dict.get("saldo_bloqueado") or 0.0),
+            tarjetas=[],
         )
+
 
 @app.post("/api/register", response_model=RegisterResponse)
 def registrar_usuario_1(user: RegisterRequest):
     return logica_registro(user)
 
+
 @app.post("/api/auth/register", response_model=RegisterResponse)
 def registrar_usuario_2(user: RegisterRequest):
     return logica_registro(user)
+
 
 @app.post("/api/login", response_model=LoginResponse)
 def iniciar_sesion_1(credenciales: LoginRequest):
     return logica_login(credenciales)
 
+
 @app.post("/api/auth/login", response_model=LoginResponse)
 def iniciar_sesion_2(credenciales: LoginRequest):
     return logica_login(credenciales)
+
+
+@app.post("/api/recargas/webhook")
+def endpoint_recarga_webhook(data: RecargaWebhookRequest, db: Session = Depends(get_db)):
+    return procesar_recarga_pasarela(
+        db=db,
+        referencia=data.referencia,
+        cedula=data.cedula,
+        telefono=data.telefono,
+        monto_raw=data.monto,
+        descripcion=data.descripcion,
+        payload_crudo=data.payload_crudo,
+    )
+
+
+@app.post("/api/transferencias/internas")
+def endpoint_transferencia_interna(data: TransferenciaInternaRequest, db: Session = Depends(get_db)):
+    return transferir_saldo_interno(
+        db=db,
+        referencia=data.referencia,
+        usuario_origen_id=data.usuario_origen_id,
+        usuario_destino_id=data.usuario_destino_id,
+        monto_raw=data.monto,
+        tipo=data.tipo,
+        descripcion=data.descripcion,
+    )
+
+
+@app.post("/api/retiros/solicitar")
+def endpoint_solicitar_retiro(data: SolicitudRetiroRequest, db: Session = Depends(get_db)):
+    return solicitar_retiro(
+        db=db,
+        referencia=data.referencia,
+        usuario_id=data.usuario_id,
+        monto_raw=data.monto,
+        descripcion=data.descripcion,
+    )
+
+
+@app.post("/api/retiros/resolver")
+def endpoint_resolver_retiro(data: ResolucionRetiroRequest, db: Session = Depends(get_db)):
+    return resolver_retiro(
+        db=db,
+        referencia=data.referencia,
+        aprobado=data.aprobado,
+        motivo=data.motivo,
+    )
