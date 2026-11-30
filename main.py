@@ -14,6 +14,7 @@ import urllib3
 
 from database import get_db, engine
 from ledger_service import (
+    obtener_saldo_usuario,
     procesar_recarga_pasarela,
     transferir_saldo_interno,
     solicitar_retiro,
@@ -21,7 +22,6 @@ from ledger_service import (
     obtener_historial_usuario,
 )
 
-# Desactivar advertencias de SSL para las peticiones al BCV
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 app = FastAPI(title="Fintech App Backend", version="1.0.0")
@@ -170,7 +170,6 @@ def test_db_connection():
 
 @app.get("/api/tasas-bcv", response_model=TasasBcvResponseModel)
 def obtener_tasas_bcv():
-    """Consulta la tasa oficial directamente haciendo scraping a la web del BCV."""
     url = "https://www.bcv.org.ve/"
     dolar_val = 36.50
     euro_val = 39.80
@@ -325,6 +324,11 @@ def iniciar_sesion_1(credenciales: LoginRequest):
 @app.post("/api/auth/login", response_model=LoginResponse)
 def iniciar_sesion_2(credenciales: LoginRequest):
     return logica_login(credenciales)
+
+
+@app.get("/api/usuarios/{usuario_id}/saldo")
+def endpoint_obtener_saldo_usuario(usuario_id: int, db: Session = Depends(get_db)):
+    return obtener_saldo_usuario(db=db, usuario_id=usuario_id)
 
 
 @app.post("/api/recargas/webhook")

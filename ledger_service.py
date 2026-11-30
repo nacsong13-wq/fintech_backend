@@ -46,6 +46,18 @@ def _generar_token_trf() -> str:
     return f"TRF-{aleatorio}"
 
 
+def obtener_saldo_usuario(db: Session, usuario_id: int) -> Dict[str, Any]:
+    usuario = db.query(Usuario).filter(Usuario.id == usuario_id).first()
+    if not usuario:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+
+    return {
+        "usuario_id": usuario.id,
+        "saldo_disponible": float(usuario.saldo_disponible or 0.0),
+        "saldo_bloqueado": float(usuario.saldo_bloqueado or 0.0),
+    }
+
+
 def procesar_recarga_pasarela(
     db: Session,
     referencia: str,
@@ -172,7 +184,6 @@ def transferir_saldo_interno(
             detail="Datos inválidos: debe indicar los últimos 6 dígitos de cuenta, cédula y teléfono del destinatario.",
         )
 
-    # Buscar destinatario candidato por cédula y validar teléfono + últimos 6 dígitos de cuenta
     candidatos_destino = (
         db.query(Usuario)
         .filter(Usuario.numero_documento == ced_limpia)
@@ -197,7 +208,6 @@ def transferir_saldo_interno(
     if usuario_origen_id == destino_candidato.id:
         raise HTTPException(status_code=400, detail="No puedes transferirte a ti mismo.")
 
-    # Bloquear filas en orden de ID para prevenir deadlocks
     ids_ordenados = sorted([usuario_origen_id, destino_candidato.id])
     usuarios_bloqueados = (
         db.query(Usuario)
@@ -214,7 +224,6 @@ def transferir_saldo_interno(
     if not origen or not destino:
         raise HTTPException(status_code=404, detail="Usuario origen o destino no encontrado.")
 
-    # Revalidar en filas bloqueadas por seguridad ante cambios concurrentes
     if (
         _normalizar_cedula(destino.numero_documento) != ced_limpia
         or _normalizar_telefono(destino.celular) != tel_limpio
@@ -234,7 +243,6 @@ def transferir_saldo_interno(
     origen.saldo_disponible = saldo_origen - monto
     destino.saldo_disponible = saldo_destino + monto
 
-    # Generar referencia única con prefijo TRF-
     referencia_trf = _generar_token_trf()
     while db.query(Transaccion).filter(Transaccion.referencia == referencia_trf).first():
         referencia_trf = _generar_token_trf()
