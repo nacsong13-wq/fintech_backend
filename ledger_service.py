@@ -8,6 +8,8 @@ from fastapi import HTTPException
 
 from models import Usuario, Transaccion, ReporteNoConciliado
 
+COMISION_TRANSFERENCIA_BS = Decimal("8.00")
+
 
 def a_monto(valor: float | int | str | Decimal) -> Decimal:
     monto = Decimal(str(valor)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
@@ -173,6 +175,8 @@ def transferir_saldo_interno(
     descripcion: Optional[str] = None,
 ) -> Dict[str, Any]:
     monto = a_monto(monto_raw)
+    comision = COMISION_TRANSFERENCIA_BS
+    total_debito_origen = (monto + comision).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
     ult6_limpio = "".join(ch for ch in (ultimos_6_cuenta or "") if ch.isdigit())
     ced_limpia = _normalizar_cedula(cedula_destino)
@@ -235,12 +239,15 @@ def transferir_saldo_interno(
         )
 
     saldo_origen = Decimal(str(origen.saldo_disponible or 0))
-    if saldo_origen < monto:
-        raise HTTPException(status_code=400, detail="Saldo disponible insuficiente para realizar el envío.")
+    if saldo_origen < total_debito_origen:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Saldo disponible insuficiente. Requiere {float(total_debito_origen):.2f} Bs (incluye comisión de {float(comision):.2f} Bs).",
+        )
 
     saldo_destino = Decimal(str(destino.saldo_disponible or 0))
 
-    origen.saldo_disponible = saldo_origen - monto
+    origen.saldo_disponible = saldo_origen - total_debito_origen
     destino.saldo_disponible = saldo_destino + monto
 
     referencia_trf = _generar_token_trf()
@@ -250,6 +257,10 @@ def transferir_saldo_interno(
     nombre_destino_completo = f"{destino.nombre or ''} {destino.apellido or ''}".strip() or destino.username
     nombre_origen_completo = f"{origen.nombre or ''} {origen.apellido or ''}".strip() or origen.username
 
+    desc_limpia = (descripcion or "").strip()
+    if not desc_limpia or "cuenta terminada en" in desc_limpia.lower():
+        desc_limpia = f"Transferencia {referencia_trf}"
+
     tx = Transaccion(
         referencia=referencia_trf,
         tipo=tipo,
@@ -257,7 +268,7 @@ def transferir_saldo_interno(
         monto=monto,
         usuario_origen_id=origen.id,
         usuario_destino_id=destino.id,
-        descripcion=descripcion or f"Envío de {nombre_origen_completo} a {nombre_destino_completo} ({referencia_trf})",
+        descripcion=desc_limpia,
     )
 
     try:
@@ -284,6 +295,8 @@ def transferir_saldo_interno(
         "tipo": tx.tipo,
         "estado": tx.estado,
         "monto": float(monto),
+        "comision": float(comision),
+        "total_debitado": float(total_debito_origen),
         "fecha_hora": fecha_str,
         "remitente_nombre": nombre_origen_completo,
         "destinatario_id": destino.id,
