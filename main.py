@@ -73,6 +73,8 @@ class LoginResponse(BaseModel):
     message: Optional[str] = None
     usuario_id: Optional[int] = None
     nombre: Optional[str] = None
+    numero_documento: Optional[str] = None
+    celular: Optional[str] = None
     numero_cuenta: Optional[str] = None
     saldo_disponible: Optional[float] = 0.0
     tarjetas: Optional[List[TarjetaDataResponse]] = []
@@ -234,7 +236,7 @@ def logica_login(credenciales: LoginRequest):
     
     with engine.connect() as connection:
         query = text("""
-            SELECT id, nombre, username, password_hash, numero_cuenta, saldo_disponible 
+            SELECT id, nombre, username, password_hash, numero_documento, celular, numero_cuenta, saldo_disponible 
             FROM usuarios 
             WHERE username = :username
         """)
@@ -253,6 +255,8 @@ def logica_login(credenciales: LoginRequest):
             message="Login exitoso",
             usuario_id=user_dict["id"],
             nombre=user_dict["nombre"],
+            numero_documento=user_dict.get("numero_documento"),
+            celular=user_dict.get("celular"),
             numero_cuenta=user_dict.get("numero_cuenta"),
             saldo_disponible=float(user_dict.get("saldo_disponible") or 0.0),
             tarjetas=[]
@@ -270,9 +274,6 @@ def registrar_usuario_2(user: RegisterRequest):
 def iniciar_sesion_1(credenciales: LoginRequest):
     return logica_login(credenciales)
 
-@app.post("/api/auth/login", response_model=LoginResponse)
-def iniciar_sesion_2(credenciales: LoginRequest):
-    return logica_login(credenciales)
 @app.post("/api/auth/login", response_model=LoginResponse)
 def iniciar_sesion_2(credenciales: LoginRequest):
     return logica_login(credenciales)
