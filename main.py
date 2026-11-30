@@ -18,6 +18,7 @@ from ledger_service import (
     transferir_saldo_interno,
     solicitar_retiro,
     resolver_retiro,
+    obtener_historial_usuario,
 )
 
 # Desactivar advertencias de SSL para las peticiones al BCV
@@ -102,9 +103,10 @@ class RecargaWebhookRequest(BaseModel):
 
 
 class TransferenciaInternaRequest(BaseModel):
-    referencia: str
     usuario_origen_id: int
-    usuario_destino_id: int
+    ultimos_6_cuenta: str
+    cedula_destino: str
+    telefono_destino: str
     monto: float
     tipo: str = "TRANSFERENCIA"
     descripcion: Optional[str] = None
@@ -342,9 +344,10 @@ def endpoint_recarga_webhook(data: RecargaWebhookRequest, db: Session = Depends(
 def endpoint_transferencia_interna(data: TransferenciaInternaRequest, db: Session = Depends(get_db)):
     return transferir_saldo_interno(
         db=db,
-        referencia=data.referencia,
         usuario_origen_id=data.usuario_origen_id,
-        usuario_destino_id=data.usuario_destino_id,
+        ultimos_6_cuenta=data.ultimos_6_cuenta,
+        cedula_destino=data.cedula_destino,
+        telefono_destino=data.telefono_destino,
         monto_raw=data.monto,
         tipo=data.tipo,
         descripcion=data.descripcion,
@@ -370,3 +373,8 @@ def endpoint_resolver_retiro(data: ResolucionRetiroRequest, db: Session = Depend
         aprobado=data.aprobado,
         motivo=data.motivo,
     )
+
+
+@app.get("/api/historial/{usuario_id}")
+def endpoint_historial_usuario(usuario_id: int, db: Session = Depends(get_db)):
+    return obtener_historial_usuario(db=db, usuario_id=usuario_id)

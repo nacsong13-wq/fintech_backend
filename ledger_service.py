@@ -1,5 +1,7 @@
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Optional, Dict, Any
+import secrets
+from typing import Optional, Dict, Any, List
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from fastapi import HTTPException
@@ -28,6 +30,20 @@ def _normalizar_cedula(ced: Optional[str]) -> str:
         partes = limpio.split("-", 1)
         return partes[1].strip()
     return limpio
+
+
+def _ultimos_6_digitos_cuenta(cuenta: Optional[str]) -> str:
+    if not cuenta:
+        return ""
+    solo_digitos = "".join(ch for ch in cuenta if ch.isdigit())
+    if len(solo_digitos) < 6:
+        return ""
+    return solo_digitos[-6:]
+
+
+def _generar_token_trf() -> str:
+    aleatorio = secrets.token_hex(4).upper()
+    return f"TRF-{aleatorio}"
 
 
 def procesar_recarga_pasarela(
@@ -136,25 +152,53 @@ def procesar_recarga_pasarela(
 
 def transferir_saldo_interno(
     db: Session,
-    referencia: str,
     usuario_origen_id: int,
-    usuario_destino_id: int,
+    ultimos_6_cuenta: str,
+    cedula_destino: str,
+    telefono_destino: str,
     monto_raw: float | int | str | Decimal,
     tipo: str = "TRANSFERENCIA",
     descripcion: Optional[str] = None,
 ) -> Dict[str, Any]:
-    if usuario_origen_id == usuario_destino_id:
-        raise HTTPException(status_code=400, detail="No puedes transferirte a ti mismo.")
-
-    ref = referencia.strip()
-    if not ref:
-        raise HTTPException(status_code=400, detail="La referencia es obligatoria.")
     monto = a_monto(monto_raw)
 
-    if db.query(Transaccion).filter(Transaccion.referencia == ref).first():
-        raise HTTPException(status_code=409, detail="La referencia de transferencia ya existe.")
+    ult6_limpio = "".join(ch for ch in (ultimos_6_cuenta or "") if ch.isdigit())
+    ced_limpia = _normalizar_cedula(cedula_destino)
+    tel_limpio = _normalizar_telefono(telefono_destino)
 
-    ids_ordenados = sorted([usuario_origen_id, usuario_destino_id])
+    if len(ult6_limpio) != 6 or not ced_limpia or not tel_limpio:
+        raise HTTPException(
+            status_code=400,
+            detail="Datos inválidos: debe indicar los últimos 6 dígitos de cuenta, cédula y teléfono del destinatario.",
+        )
+
+    # Buscar destinatario candidato por cédula y validar teléfono + últimos 6 dígitos de cuenta
+    candidatos_destino = (
+        db.query(Usuario)
+        .filter(Usuario.numero_documento == ced_limpia)
+        .all()
+    )
+
+    destino_candidato: Optional[Usuario] = None
+    for u in candidatos_destino:
+        if (
+            _normalizar_telefono(u.celular) == tel_limpio
+            and _ultimos_6_digitos_cuenta(u.numero_cuenta) == ult6_limpio
+        ):
+            destino_candidato = u
+            break
+
+    if not destino_candidato:
+        raise HTTPException(
+            status_code=400,
+            detail="Datos del destinatario inválidos: verifique los últimos 6 dígitos de cuenta, cédula y teléfono.",
+        )
+
+    if usuario_origen_id == destino_candidato.id:
+        raise HTTPException(status_code=400, detail="No puedes transferirte a ti mismo.")
+
+    # Bloquear filas en orden de ID para prevenir deadlocks
+    ids_ordenados = sorted([usuario_origen_id, destino_candidato.id])
     usuarios_bloqueados = (
         db.query(Usuario)
         .filter(Usuario.id.in_(ids_ordenados))
@@ -165,43 +209,78 @@ def transferir_saldo_interno(
     mapa_usuarios = {u.id: u for u in usuarios_bloqueados}
 
     origen = mapa_usuarios.get(usuario_origen_id)
-    destino = mapa_usuarios.get(usuario_destino_id)
+    destino = mapa_usuarios.get(destino_candidato.id)
 
     if not origen or not destino:
         raise HTTPException(status_code=404, detail="Usuario origen o destino no encontrado.")
 
+    # Revalidar en filas bloqueadas por seguridad ante cambios concurrentes
+    if (
+        _normalizar_cedula(destino.numero_documento) != ced_limpia
+        or _normalizar_telefono(destino.celular) != tel_limpio
+        or _ultimos_6_digitos_cuenta(destino.numero_cuenta) != ult6_limpio
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Datos del destinatario inválidos.",
+        )
+
     saldo_origen = Decimal(str(origen.saldo_disponible or 0))
     if saldo_origen < monto:
-        raise HTTPException(status_code=400, detail="Saldo disponible insuficiente.")
+        raise HTTPException(status_code=400, detail="Saldo disponible insuficiente para realizar el envío.")
 
     saldo_destino = Decimal(str(destino.saldo_disponible or 0))
 
     origen.saldo_disponible = saldo_origen - monto
     destino.saldo_disponible = saldo_destino + monto
 
+    # Generar referencia única con prefijo TRF-
+    referencia_trf = _generar_token_trf()
+    while db.query(Transaccion).filter(Transaccion.referencia == referencia_trf).first():
+        referencia_trf = _generar_token_trf()
+
+    nombre_destino_completo = f"{destino.nombre or ''} {destino.apellido or ''}".strip() or destino.username
+    nombre_origen_completo = f"{origen.nombre or ''} {origen.apellido or ''}".strip() or origen.username
+
     tx = Transaccion(
-        referencia=ref,
+        referencia=referencia_trf,
         tipo=tipo,
         estado="COMPLETADA",
         monto=monto,
         usuario_origen_id=origen.id,
         usuario_destino_id=destino.id,
-        descripcion=descripcion or f"{tipo} ref {ref}",
+        descripcion=descripcion or f"Envío de {nombre_origen_completo} a {nombre_destino_completo} ({referencia_trf})",
     )
 
     try:
         db.add(tx)
         db.commit()
         db.refresh(origen)
+        db.refresh(destino)
         db.refresh(tx)
     except IntegrityError:
         db.rollback()
-        raise HTTPException(status_code=409, detail="Referencia duplicada.")
+        raise HTTPException(status_code=409, detail="Conflicto al generar la referencia TRF.")
+
+    fecha_str = (
+        tx.fecha_hora.astimezone(timezone.utc).isoformat()
+        if tx.fecha_hora
+        else datetime.now(timezone.utc).isoformat()
+    )
 
     return {
         "status": "completada",
         "message": "Transferencia interna realizada con éxito.",
+        "referencia": tx.referencia,
         "transaccion_id": tx.id,
+        "tipo": tx.tipo,
+        "estado": tx.estado,
+        "monto": float(monto),
+        "fecha_hora": fecha_str,
+        "remitente_nombre": nombre_origen_completo,
+        "destinatario_id": destino.id,
+        "destinatario_nombre": nombre_destino_completo,
+        "destinatario_ultimos_6": ult6_limpio,
         "saldo_disponible_origen": float(origen.saldo_disponible),
         "saldo_bloqueado_origen": float(origen.saldo_bloqueado),
     }
@@ -263,6 +342,7 @@ def solicitar_retiro(
         "status": "pendiente",
         "message": "Retiro solicitado; monto bloqueado mientras se procesa la salida.",
         "transaccion_id": tx.id,
+        "referencia": tx.referencia,
         "saldo_disponible": float(usuario.saldo_disponible),
         "saldo_bloqueado": float(usuario.saldo_bloqueado),
     }
@@ -327,7 +407,43 @@ def resolver_retiro(
         "status": estado_final.lower(),
         "message": mensaje,
         "transaccion_id": tx.id,
+        "referencia": tx.referencia,
         "estado": tx.estado,
         "saldo_disponible": float(usuario.saldo_disponible),
         "saldo_bloqueado": float(usuario.saldo_bloqueado),
     }
+
+
+def obtener_historial_usuario(db: Session, usuario_id: int) -> List[Dict[str, Any]]:
+    movimientos = (
+        db.query(Transaccion)
+        .filter(
+            (Transaccion.usuario_origen_id == usuario_id)
+            | (Transaccion.usuario_destino_id == usuario_id)
+        )
+        .order_by(Transaccion.id.desc())
+        .all()
+    )
+
+    resultado: List[Dict[str, Any]] = []
+    for m in movimientos:
+        if m.usuario_origen_id == usuario_id and m.usuario_destino_id != usuario_id:
+            direccion = "ENVIADO"
+            monto_mostrado = -abs(float(m.monto))
+        else:
+            direccion = "RECIBIDO"
+            monto_mostrado = abs(float(m.monto))
+
+        resultado.append(
+            {
+                "id": m.id,
+                "tipo": m.tipo,
+                "estado": m.estado,
+                "direccion": direccion,
+                "descripcion": m.descripcion or "",
+                "monto": monto_mostrado,
+                "fecha_hora": m.fecha_hora.isoformat() if m.fecha_hora else "",
+                "referencia": m.referencia,
+            }
+        )
+    return resultado
