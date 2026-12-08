@@ -242,7 +242,7 @@ def transferir_saldo_interno(
     if saldo_origen < total_debito_origen:
         raise HTTPException(
             status_code=400,
-            detail=f"Saldo disponible insuficiente. Requiere {float(total_debito_origen):.2f} Bs (incluye comisión de {float(comision):.2f} Bs).",
+            detail="Saldo disponible insuficiente para realizar el envío.",
         )
 
     saldo_destino = Decimal(str(destino.saldo_disponible or 0))
@@ -446,6 +446,12 @@ def obtener_historial_usuario(db: Session, usuario_id: int) -> List[Dict[str, An
         .all()
     )
 
+    origen_ids = {m.usuario_origen_id for m in movimientos if m.usuario_origen_id is not None}
+    mapa_origenes: Dict[int, str] = {}
+    if origen_ids:
+        for u in db.query(Usuario).filter(Usuario.id.in_(origen_ids)).all():
+            mapa_origenes[u.id] = f"{u.nombre or ''} {u.apellido or ''}".strip() or u.username
+
     resultado: List[Dict[str, Any]] = []
     for m in movimientos:
         if m.usuario_origen_id == usuario_id and m.usuario_destino_id != usuario_id:
@@ -465,6 +471,7 @@ def obtener_historial_usuario(db: Session, usuario_id: int) -> List[Dict[str, An
                 "monto": monto_mostrado,
                 "fecha_hora": m.fecha_hora.isoformat() if m.fecha_hora else "",
                 "referencia": m.referencia,
+                "remitente_nombre": mapa_origenes.get(m.usuario_origen_id, "") if m.usuario_origen_id else "",
             }
         )
     return resultado
