@@ -18,6 +18,7 @@ class Usuario(Base):
     saldo_disponible = Column(Numeric(14, 2), nullable=False, default=0.00)
     saldo_bloqueado = Column(Numeric(14, 2), nullable=False, default=0.00)
     verificado = Column(Boolean, nullable=False, default=False)
+    fcm_token = Column(String, nullable=True, index=True)
 
 
 class Transaccion(Base):

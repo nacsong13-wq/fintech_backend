@@ -1,14 +1,115 @@
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
+import json
+import os
 import secrets
 from typing import Optional, Dict, Any, List
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from fastapi import HTTPException
 
+try:
+    import firebase_admin
+    from firebase_admin import credentials, messaging
+except Exception:
+    firebase_admin = None
+    credentials = None
+    messaging = None
+
 from models import Usuario, Transaccion, ReporteNoConciliado
 
 COMISION_TRANSFERENCIA_BS = Decimal("8.00")
+CUENTA_COMISION_USERNAME = "su"
+
+
+def _asegurar_firebase_inicializado() -> bool:
+    if firebase_admin is None or credentials is None or messaging is None:
+        return False
+    try:
+        if firebase_admin._apps:
+            return True
+
+        cred_json = os.getenv("FIREBASE_CREDENTIALS_JSON", "").strip()
+        cred_path = os.getenv("FIREBASE_CREDENTIALS_PATH", "").strip()
+
+        if cred_json:
+            cred_dict = json.loads(cred_json)
+            cred = credentials.Certificate(cred_dict)
+            firebase_admin.initialize_app(cred)
+            return True
+
+        if cred_path and os.path.exists(cred_path):
+            cred = credentials.Certificate(cred_path)
+            firebase_admin.initialize_app(cred)
+            return True
+
+        firebase_admin.initialize_app()
+        return True
+    except Exception as e:
+        print(f"Error inicializando Firebase Admin: {e}")
+        return False
+
+
+def enviar_notificacion_pago_fcm(
+    fcm_token: Optional[str],
+    transaccion_id: int,
+    referencia: str,
+    monto: Decimal,
+    remitente_nombre: str,
+    descripcion: str,
+    fecha_hora: str,
+    tipo: str = "TRANSFERENCIA",
+) -> None:
+    token_limpio = (fcm_token or "").strip()
+    if not token_limpio:
+        return
+    if not _asegurar_firebase_inicializado():
+        return
+
+    try:
+        monto_str = f"{monto.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
+        payload_data = {
+            "transaccion_id": str(transaccion_id),
+            "referencia": str(referencia),
+            "monto": monto_str,
+            "remitente_nombre": str(remitente_nombre or ""),
+            "descripcion": str(descripcion or "Pago recibido en Emy"),
+            "fecha_hora": str(fecha_hora or ""),
+            "tipo": str(tipo or "TRANSFERENCIA"),
+            "direccion": "RECIBIDO",
+            "estado": "COMPLETADA",
+        }
+
+        mensaje = messaging.Message(
+            token=token_limpio,
+            data=payload_data,
+            android=messaging.AndroidConfig(
+                priority="high",
+                ttl=0,
+            ),
+        )
+        messaging.send(mensaje)
+    except Exception as e:
+        print(f"Error enviando notificación FCM: {e}")
+
+
+def guardar_fcm_token_usuario(db: Session, usuario_id: int, fcm_token: str) -> Dict[str, Any]:
+    token_limpio = (fcm_token or "").strip()
+    if not token_limpio:
+        raise HTTPException(status_code=400, detail="El fcm_token es obligatorio.")
+
+    usuario = db.query(Usuario).filter(Usuario.id == usuario_id).first()
+    if not usuario:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+
+    usuario.fcm_token = token_limpio
+    db.commit()
+    db.refresh(usuario)
+
+    return {
+        "success": True,
+        "message": "Token FCM actualizado correctamente.",
+    }
 
 
 def a_monto(valor: float | int | str | Decimal) -> Decimal:
@@ -43,9 +144,9 @@ def _ultimos_6_digitos_cuenta(cuenta: Optional[str]) -> str:
     return solo_digitos[-6:]
 
 
-def _generar_token_trf() -> str:
+def _generar_token_trf(prefijo: str = "TRF") -> str:
     aleatorio = secrets.token_hex(4).upper()
-    return f"TRF-{aleatorio}"
+    return f"{prefijo}-{aleatorio}"
 
 
 def obtener_saldo_usuario(db: Session, usuario_id: int) -> Dict[str, Any]:
@@ -97,7 +198,7 @@ def procesar_recarga_pasarela(
 
     candidatos = (
         db.query(Usuario)
-        .filter(Usuario.numero_documento == ced_buscada)
+        .filter(Usuario.numero_documento == ced_buscada, Usuario.es_oculta.is_(False))
         .with_for_update()
         .all()
     )
@@ -154,6 +255,22 @@ def procesar_recarga_pasarela(
         db.rollback()
         raise HTTPException(status_code=409, detail="La referencia ya fue registrada.")
 
+    fecha_str = (
+        tx.fecha_hora.astimezone(timezone.utc).isoformat()
+        if tx.fecha_hora
+        else datetime.now(timezone.utc).isoformat()
+    )
+    enviar_notificacion_pago_fcm(
+        fcm_token=usuario_match.fcm_token,
+        transaccion_id=tx.id,
+        referencia=tx.referencia,
+        monto=monto,
+        remitente_nombre="Emy",
+        descripcion=tx.descripcion or f"Recarga confirmada ref {ref}",
+        fecha_hora=fecha_str,
+        tipo="RECARGA",
+    )
+
     return {
         "status": "acreditado",
         "message": "Recarga acreditada exitosamente.",
@@ -190,7 +307,7 @@ def transferir_saldo_interno(
 
     candidatos_destino = (
         db.query(Usuario)
-        .filter(Usuario.numero_documento == ced_limpia)
+        .filter(Usuario.numero_documento == ced_limpia, Usuario.es_oculta.is_(False))
         .all()
     )
 
@@ -212,10 +329,19 @@ def transferir_saldo_interno(
     if usuario_origen_id == destino_candidato.id:
         raise HTTPException(status_code=400, detail="No puedes transferirte a ti mismo.")
 
-    ids_ordenados = sorted([usuario_origen_id, destino_candidato.id])
+    cuenta_comision_candidata = (
+        db.query(Usuario)
+        .filter(Usuario.username == CUENTA_COMISION_USERNAME)
+        .first()
+    )
+
+    ids_a_bloquear = {usuario_origen_id, destino_candidato.id}
+    if cuenta_comision_candidata:
+        ids_a_bloquear.add(cuenta_comision_candidata.id)
+
     usuarios_bloqueados = (
         db.query(Usuario)
-        .filter(Usuario.id.in_(ids_ordenados))
+        .filter(Usuario.id.in_(sorted(ids_a_bloquear)))
         .order_by(Usuario.id.asc())
         .with_for_update()
         .all()
@@ -224,9 +350,13 @@ def transferir_saldo_interno(
 
     origen = mapa_usuarios.get(usuario_origen_id)
     destino = mapa_usuarios.get(destino_candidato.id)
+    cuenta_comision = mapa_usuarios.get(cuenta_comision_candidata.id) if cuenta_comision_candidata else None
 
     if not origen or not destino:
         raise HTTPException(status_code=404, detail="Usuario origen o destino no encontrado.")
+
+    if origen.es_oculta:
+        raise HTTPException(status_code=403, detail="Operación no permitida desde cuenta interna.")
 
     if (
         _normalizar_cedula(destino.numero_documento) != ced_limpia
@@ -250,9 +380,9 @@ def transferir_saldo_interno(
     origen.saldo_disponible = saldo_origen - total_debito_origen
     destino.saldo_disponible = saldo_destino + monto
 
-    referencia_trf = _generar_token_trf()
+    referencia_trf = _generar_token_trf("TRF")
     while db.query(Transaccion).filter(Transaccion.referencia == referencia_trf).first():
-        referencia_trf = _generar_token_trf()
+        referencia_trf = _generar_token_trf("TRF")
 
     nombre_destino_completo = f"{destino.nombre or ''} {destino.apellido or ''}".strip() or destino.username
     nombre_origen_completo = f"{origen.nombre or ''} {origen.apellido or ''}".strip() or origen.username
@@ -270,13 +400,34 @@ def transferir_saldo_interno(
         usuario_destino_id=destino.id,
         descripcion=desc_limpia,
     )
+    db.add(tx)
+
+    if cuenta_comision and comision > Decimal("0.00"):
+        saldo_comision_actual = Decimal(str(cuenta_comision.saldo_disponible or 0))
+        cuenta_comision.saldo_disponible = saldo_comision_actual + comision
+
+        ref_comision = f"COM-{referencia_trf}"
+        while db.query(Transaccion).filter(Transaccion.referencia == ref_comision).first():
+            ref_comision = _generar_token_trf("COM")
+
+        tx_comision = Transaccion(
+            referencia=ref_comision,
+            tipo="COMISION",
+            estado="COMPLETADA",
+            monto=comision,
+            usuario_origen_id=origen.id,
+            usuario_destino_id=cuenta_comision.id,
+            descripcion=f"Comisión 8.00 Bs. por {referencia_trf}",
+        )
+        db.add(tx_comision)
 
     try:
-        db.add(tx)
         db.commit()
         db.refresh(origen)
         db.refresh(destino)
         db.refresh(tx)
+        if cuenta_comision:
+            db.refresh(cuenta_comision)
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="Conflicto al generar la referencia TRF.")
@@ -285,6 +436,17 @@ def transferir_saldo_interno(
         tx.fecha_hora.astimezone(timezone.utc).isoformat()
         if tx.fecha_hora
         else datetime.now(timezone.utc).isoformat()
+    )
+
+    enviar_notificacion_pago_fcm(
+        fcm_token=destino.fcm_token,
+        transaccion_id=tx.id,
+        referencia=tx.referencia,
+        monto=monto,
+        remitente_nombre=nombre_origen_completo,
+        descripcion=desc_limpia,
+        fecha_hora=fecha_str,
+        tipo=tx.tipo,
     )
 
     return {
@@ -436,15 +598,27 @@ def resolver_retiro(
 
 
 def obtener_historial_usuario(db: Session, usuario_id: int) -> List[Dict[str, Any]]:
-    movimientos = (
-        db.query(Transaccion)
-        .filter(
-            (Transaccion.usuario_origen_id == usuario_id)
-            | (Transaccion.usuario_destino_id == usuario_id)
+    usuario = db.query(Usuario).filter(Usuario.id == usuario_id).first()
+    es_cuenta_comision = bool(usuario and usuario.username == CUENTA_COMISION_USERNAME)
+
+    if es_cuenta_comision:
+        movimientos = (
+            db.query(Transaccion)
+            .filter(Transaccion.usuario_destino_id == usuario_id)
+            .order_by(Transaccion.id.desc())
+            .all()
         )
-        .order_by(Transaccion.id.desc())
-        .all()
-    )
+    else:
+        movimientos = (
+            db.query(Transaccion)
+            .filter(
+                Transaccion.tipo != "COMISION",
+                (Transaccion.usuario_origen_id == usuario_id)
+                | (Transaccion.usuario_destino_id == usuario_id),
+            )
+            .order_by(Transaccion.id.desc())
+            .all()
+        )
 
     origen_ids = {m.usuario_origen_id for m in movimientos if m.usuario_origen_id is not None}
     mapa_origenes: Dict[int, str] = {}
