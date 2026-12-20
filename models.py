@@ -18,6 +18,7 @@ class Usuario(Base):
     saldo_disponible = Column(Numeric(14, 2), nullable=False, default=0.00)
     saldo_bloqueado = Column(Numeric(14, 2), nullable=False, default=0.00)
     verificado = Column(Boolean, nullable=False, default=False)
+    es_oculta = Column(Boolean, nullable=False, default=False)
     fcm_token = Column(String, nullable=True, index=True)
 
 
@@ -26,8 +27,8 @@ class Transaccion(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     referencia = Column(String(64), unique=True, index=True, nullable=False)
-    tipo = Column(String(30), nullable=False)  # RECARGA, PAGO_QR, PAGO_NFC, TRANSFERENCIA, RETIRO
-    estado = Column(String(20), nullable=False, default="PENDIENTE")  # PENDIENTE, COMPLETADA, FALLIDA, RECHAZADA
+    tipo = Column(String(30), nullable=False)
+    estado = Column(String(20), nullable=False, default="PENDIENTE")
     monto = Column(Numeric(14, 2), nullable=False)
     usuario_origen_id = Column(Integer, ForeignKey("usuarios.id"), nullable=True)
     usuario_destino_id = Column(Integer, ForeignKey("usuarios.id"), nullable=True)
