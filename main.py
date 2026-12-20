@@ -1,27 +1,33 @@
-from fastapi import FastAPI, Depends, HTTPException
+import os
+import random
+from typing import Optional, List, Dict, Any
+
+from bs4 import BeautifulSoup
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from passlib.context import CryptContext
 from pydantic import BaseModel
-from typing import Optional, List, Any, Dict
-from datetime import datetime
+import requests
 from sqlalchemy import text
 from sqlalchemy.orm import Session
-from passlib.context import CryptContext
-import random
-import re
+from supabase import Client, create_client
+import urllib3
 
 from database import engine, ensure_fcm_column, get_db
-from models import Base
 from ledger_service import (
+    guardar_fcm_token_usuario,
+    obtener_historial_usuario,
     obtener_saldo_usuario,
     procesar_recarga_pasarela,
-    transferir_saldo_interno,
-    solicitar_retiro,
     resolver_retiro,
-    obtener_historial_usuario,
-    guardar_fcm_token_usuario,
+    solicitar_retiro,
+    transferir_saldo_interno,
 )
+from models import Base
 
-app = FastAPI(title="Fintech API", version="1.0.0")
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+app = FastAPI(title="Fintech App Backend", version="1.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -33,6 +39,13 @@ app.add_middleware(
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
+SUPABASE_URL = os.getenv("SUPABASE_URL", "")
+SUPABASE_KEY = os.getenv("SUPABASE_KEY", "")
+
+supabase: Optional[Client] = None
+if SUPABASE_URL and SUPABASE_KEY:
+    supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
+
 
 @app.on_event("startup")
 def on_startup():
@@ -43,58 +56,14 @@ def on_startup():
     ensure_fcm_column()
 
 
-def hash_password(password: str) -> str:
-    return pwd_context.hash(password)
-
-
-def verify_password(plain_password: str, hashed_password: str) -> bool:
-    if not hashed_password:
-        return False
-    if hashed_password.startswith("$"):
-        try:
-            return pwd_context.verify(plain_password, hashed_password)
-        except Exception:
-            return plain_password == hashed_password
-    return plain_password == hashed_password
-
-
-def _normalizar_numero_cuenta(numero_cuenta: Optional[str]) -> Optional[str]:
-    if not numero_cuenta:
-        return None
-    limpio = numero_cuenta.strip()
-    if re.match(r"^\d{4}-\d{4}-\d{4}$", limpio):
-        return limpio
-    solo_digitos = "".join(ch for ch in limpio if ch.isdigit())
-    if len(solo_digitos) == 12:
-        return f"{solo_digitos[0:4]}-{solo_digitos[4:8]}-{solo_digitos[8:12]}"
-    return limpio
-
-
-def _generar_numero_cuenta_unico(connection) -> str:
-    while True:
-        bloque1 = random.randint(1000, 9999)
-        bloque2 = random.randint(1000, 9999)
-        bloque3 = random.randint(1000, 9999)
-        candidata = f"{bloque1}-{bloque2}-{bloque3}"
-        existe = connection.execute(
-            text("SELECT id FROM usuarios WHERE numero_cuenta = :nc"),
-            {"nc": candidata},
-        ).fetchone()
-        if not existe:
-            return candidata
-
-
-class RegistroRequest(BaseModel):
+class RegisterRequest(BaseModel):
     nombre: str
-    apellido: Optional[str] = ""
-    correo: Optional[str] = None
-    tipo_documento: Optional[str] = "V"
-    numero_documento: Optional[str] = None
-    celular: Optional[str] = None
-    username: Optional[str] = None
+    apellido: str
+    correo: str
+    cedula: str
+    celular: Optional[str] = ""
+    username: str
     password: str
-    numero_cuenta: Optional[str] = None
-    fcm_token: Optional[str] = None
 
 
 class LoginRequest(BaseModel):
@@ -108,7 +77,46 @@ class FcmTokenRequest(BaseModel):
     fcm_token: str
 
 
-class RecargaPasarelaRequest(BaseModel):
+class GenericResponse(BaseModel):
+    message: str
+    success: bool
+
+
+class TarjetaDataResponse(BaseModel):
+    id: int
+    banco: str
+    numero_enmascarado: str
+    fecha_exp: str
+    nfc_habilitado: bool = True
+    compras_web_habilitadas: bool = True
+
+
+class LoginResponse(BaseModel):
+    token: Optional[str] = None
+    message: Optional[str] = None
+    usuario_id: Optional[int] = None
+    nombre: Optional[str] = None
+    numero_documento: Optional[str] = None
+    celular: Optional[str] = None
+    numero_cuenta: Optional[str] = None
+    saldo_disponible: Optional[float] = 0.0
+    saldo_bloqueado: Optional[float] = 0.0
+    tarjetas: Optional[List[TarjetaDataResponse]] = []
+
+
+class RegisterResponse(BaseModel):
+    success: bool
+    message: str
+    numero_cuenta: Optional[str] = None
+
+
+class TasasBcvResponseModel(BaseModel):
+    dolar: float
+    euro: float
+    fecha: Optional[str] = ""
+
+
+class RecargaWebhookRequest(BaseModel):
     referencia: str
     cedula: str
     telefono: str
@@ -123,150 +131,202 @@ class TransferenciaInternaRequest(BaseModel):
     cedula_destino: str
     telefono_destino: str
     monto: float
-    tipo: Optional[str] = "TRANSFERENCIA"
+    tipo: str = "TRANSFERENCIA"
     descripcion: Optional[str] = None
 
 
-class RetiroSolicitarRequest(BaseModel):
+class SolicitudRetiroRequest(BaseModel):
     referencia: str
     usuario_id: int
     monto: float
     descripcion: Optional[str] = None
 
 
-class RetiroResolverRequest(BaseModel):
+class ResolucionRetiroRequest(BaseModel):
     referencia: str
     aprobado: bool
     motivo: Optional[str] = None
 
 
-class TarjetaResponse(BaseModel):
-    id: int
-    banco: Optional[str] = "Emy"
-    numero_enmascarado: str
-    fecha_exp: str
-    nfc_habilitado: bool
-    compras_web_habilitadas: bool
+def generar_numero_cuenta() -> str:
+    sufijo = "".join([str(random.randint(0, 9)) for _ in range(8)])
+    return f"0185-{sufijo[:4]}-{sufijo[4:]}"
 
 
-class LoginResponse(BaseModel):
-    token: str
-    message: str
-    usuario_id: int
-    nombre: str
-    numero_documento: Optional[str] = None
-    celular: Optional[str] = None
-    numero_cuenta: Optional[str] = None
-    saldo_disponible: float = 0.0
-    saldo_bloqueado: float = 0.0
-    tarjetas: List[TarjetaResponse] = []
+def hash_password(password: str) -> str:
+    return pwd_context.hash(password)
 
 
-class TransaccionItem(BaseModel):
-    id: int
-    tipo: str
-    estado: str
-    direccion: str
-    descripcion: str
-    monto: float
-    fecha_hora: str
-    referencia: str
-    remitente_nombre: Optional[str] = ""
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    try:
+        if not hashed_password.startswith("$"):
+            return plain_password == hashed_password
+        return pwd_context.verify(plain_password, hashed_password)
+    except Exception:
+        return plain_password == hashed_password
 
 
-def logica_registro(datos: RegistroRequest):
+@app.get("/")
+def read_root():
+    return {"status": "online", "message": "API Fintech operando correctamente con SQLAlchemy"}
+
+
+@app.get("/api/test-db")
+def test_db_connection():
+    if not engine:
+        return {"status": "error", "message": "Motor de SQLAlchemy no inicializado."}
+    try:
+        with engine.connect() as connection:
+            result = connection.execute(text("SELECT id, username, correo FROM usuarios LIMIT 5;"))
+            rows = [dict(row._mapping) for row in result]
+        return {
+            "status": "success",
+            "message": "¡Comunicación exitosa con PostgreSQL usando SQLAlchemy!",
+            "registros_encontrados": rows,
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "message": f"Error al consultar la base de datos: {str(e)}",
+        }
+
+
+@app.get("/api/tasas-bcv", response_model=TasasBcvResponseModel)
+def obtener_tasas_bcv():
+    url = "https://www.bcv.org.ve/"
+    dolar_val = 36.50
+    euro_val = 39.80
+    fecha_val = ""
+    obtenido_bcv = False
+
+    def limpiar_monto_bcv(texto: str) -> float:
+        limpio = texto.strip().replace(".", "").replace(",", ".")
+        return float(limpio)
+
+    try:
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        }
+        response = requests.get(url, headers=headers, timeout=10, verify=False)
+        if response.status_code == 200:
+            soup = BeautifulSoup(response.text, "html.parser")
+
+            div_dolar = soup.find("div", id="dolar")
+            if div_dolar:
+                strong_dolar = div_dolar.find("strong")
+                if strong_dolar:
+                    dolar_val = limpiar_monto_bcv(strong_dolar.text)
+                    obtenido_bcv = True
+
+            div_euro = soup.find("div", id="euro")
+            if div_euro:
+                strong_euro = div_euro.find("strong")
+                if strong_euro:
+                    euro_val = limpiar_monto_bcv(strong_euro.text)
+                    obtenido_bcv = True
+
+            div_fecha = soup.find("span", class_="date-display-single")
+            if div_fecha:
+                fecha_val = div_fecha.text.strip()
+
+    except Exception as e:
+        print(f"Error al conectar con la web del BCV: {e}")
+
+    if not obtenido_bcv:
+        try:
+            resp_usd = requests.get(
+                "https://ve.dolarapi.com/v1/dolares/oficial",
+                timeout=8,
+                verify=False,
+            )
+            if resp_usd.status_code == 200:
+                data_usd = resp_usd.json()
+                for k in ("promedio", "venta", "compra"):
+                    if data_usd.get(k) is not None:
+                        dolar_val = float(str(data_usd[k]).replace(",", "."))
+                        break
+
+            resp_eur = requests.get(
+                "https://ve.dolarapi.com/v1/dolares/euro",
+                timeout=8,
+                verify=False,
+            )
+            if resp_eur.status_code == 200:
+                data_eur = resp_eur.json()
+                for k in ("promedio", "venta", "compra"):
+                    if data_eur.get(k) is not None:
+                        euro_val = float(str(data_eur[k]).replace(",", "."))
+                        break
+        except Exception as e:
+            print(f"Error al consultar respaldo de tasa BCV: {e}")
+
+    return {
+        "dolar": dolar_val,
+        "euro": euro_val,
+        "fecha": fecha_val,
+    }
+
+
+def logica_registro(user: RegisterRequest):
     if not engine:
         raise HTTPException(status_code=500, detail="Base de datos no conectada.")
 
-    username_limpio = (datos.username or "").strip()
-    if not username_limpio:
-        base_user = (datos.correo or datos.nombre or "usuario").split("@")[0]
-        base_user = re.sub(r"[^a-zA-Z0-9_]", "", base_user).lower() or "usuario"
-        username_limpio = f"{base_user}_{random.randint(100, 999)}"
-
-    if username_limpio.lower() == "su":
-        raise HTTPException(status_code=400, detail="Nombre de usuario reservado.")
-
-    correo_limpio = (datos.correo or "").strip() or None
+    if (user.username or "").strip().lower() in {"su", "suadmin", "admin", "root", "sistema"}:
+        raise HTTPException(status_code=400, detail="El nombre de usuario está reservado.")
 
     with engine.connect() as connection:
-        existing_user = connection.execute(
+        check_user = connection.execute(
             text("SELECT id FROM usuarios WHERE username = :username"),
-            {"username": username_limpio},
+            {"username": user.username},
         ).fetchone()
-        if existing_user:
-            raise HTTPException(status_code=400, detail="El nombre de usuario ya existe.")
 
-        if correo_limpio:
-            existing_email = connection.execute(
-                text("SELECT id FROM usuarios WHERE correo = :correo"),
-                {"correo": correo_limpio},
-            ).fetchone()
-            if existing_email:
-                raise HTTPException(status_code=400, detail="El correo ya está registrado.")
+        if check_user:
+            raise HTTPException(status_code=400, detail="El nombre de usuario ya se encuentra registrado.")
 
-        numero_cuenta_final = _normalizar_numero_cuenta(datos.numero_cuenta)
-        if not numero_cuenta_final:
-            numero_cuenta_final = _generar_numero_cuenta_unico(connection)
-        else:
-            existe_nc = connection.execute(
-                text("SELECT id FROM usuarios WHERE numero_cuenta = :nc"),
-                {"nc": numero_cuenta_final},
-            ).fetchone()
-            if existe_nc:
-                numero_cuenta_final = _generar_numero_cuenta_unico(connection)
+        check_email = connection.execute(
+            text("SELECT id FROM usuarios WHERE correo = :correo"),
+            {"correo": user.correo},
+        ).fetchone()
 
-        hashed_pwd = hash_password(datos.password)
-        fcm_limpio = (datos.fcm_token or "").strip() or None
+        if check_email:
+            raise HTTPException(status_code=400, detail="El correo electrónico ya se encuentra registrado.")
+
+        nuevo_numero_cuenta = generar_numero_cuenta()
+        hashed_pwd = hash_password(user.password)
+
+        partes_cedula = user.cedula.split("-")
+        tipo_doc = partes_cedula[0] if len(partes_cedula) > 1 else "V"
+        num_doc = partes_cedula[1] if len(partes_cedula) > 1 else user.cedula
 
         insert_query = text("""
-            INSERT INTO usuarios (
-                nombre, apellido, correo, tipo_documento, numero_documento,
-                celular, username, password_hash, numero_cuenta,
-                saldo_disponible, saldo_bloqueado, verificado, es_oculta, fcm_token
-            )
-            VALUES (
-                :nombre, :apellido, :correo, :tipo_documento, :numero_documento,
-                :celular, :username, :password_hash, :numero_cuenta,
-                0.00, 0.00, FALSE, FALSE, :fcm_token
-            )
-            RETURNING id, nombre, numero_documento, celular, numero_cuenta, saldo_disponible, saldo_bloqueado
+            INSERT INTO usuarios (nombre, apellido, correo, tipo_documento, numero_documento, celular, username, password_hash, numero_cuenta, saldo_disponible, saldo_bloqueado, verificado, es_oculta)
+            VALUES (:nombre, :apellido, :correo, :tipo_doc, :num_doc, :celular, :username, :password_hash, :numero_cuenta, :saldo_disponible, :saldo_bloqueado, :verificado, FALSE)
         """)
 
-        try:
-            row = connection.execute(
-                insert_query,
-                {
-                    "nombre": datos.nombre.strip(),
-                    "apellido": (datos.apellido or "").strip(),
-                    "correo": correo_limpio,
-                    "tipo_documento": (datos.tipo_documento or "V").strip(),
-                    "numero_documento": (datos.numero_documento or "").strip(),
-                    "celular": (datos.celular or "").strip(),
-                    "username": username_limpio,
-                    "password_hash": hashed_pwd,
-                    "numero_cuenta": numero_cuenta_final,
-                    "fcm_token": fcm_limpio,
-                },
-            ).fetchone()
-            connection.commit()
-        except Exception as e:
-            connection.rollback()
-            raise HTTPException(status_code=400, detail=f"Error registrando usuario: {str(e)}")
-
-        user_dict = dict(row._mapping)
-        return LoginResponse(
-            token="fake-jwt-token-active",
-            message="Registro exitoso",
-            usuario_id=user_dict["id"],
-            nombre=user_dict["nombre"],
-            numero_documento=user_dict.get("numero_documento"),
-            celular=user_dict.get("celular"),
-            numero_cuenta=user_dict.get("numero_cuenta"),
-            saldo_disponible=float(user_dict.get("saldo_disponible") or 0.0),
-            saldo_bloqueado=float(user_dict.get("saldo_bloqueado") or 0.0),
-            tarjetas=[],
+        connection.execute(
+            insert_query,
+            {
+                "nombre": user.nombre,
+                "apellido": user.apellido,
+                "correo": user.correo,
+                "tipo_doc": tipo_doc,
+                "num_doc": num_doc,
+                "celular": user.celular or "",
+                "username": user.username,
+                "password_hash": hashed_pwd,
+                "numero_cuenta": nuevo_numero_cuenta,
+                "saldo_disponible": 0.0,
+                "saldo_bloqueado": 0.0,
+                "verificado": False,
+            },
         )
+        connection.commit()
+
+    return RegisterResponse(
+        success=True,
+        message="Usuario registrado exitosamente.",
+        numero_cuenta=nuevo_numero_cuenta,
+    )
 
 
 def logica_login(credenciales: LoginRequest):
@@ -314,93 +374,90 @@ def logica_login(credenciales: LoginRequest):
         )
 
 
-@app.post("/api/registro", response_model=LoginResponse)
-def registro_api(datos: RegistroRequest):
-    return logica_registro(datos)
+@app.post("/api/register", response_model=RegisterResponse)
+def registrar_usuario_1(user: RegisterRequest):
+    return logica_registro(user)
 
 
-@app.post("/api/auth/registro", response_model=LoginResponse)
-def auth_registro_api(datos: RegistroRequest):
-    return logica_registro(datos)
+@app.post("/api/auth/register", response_model=RegisterResponse)
+def registrar_usuario_2(user: RegisterRequest):
+    return logica_registro(user)
 
 
 @app.post("/api/login", response_model=LoginResponse)
-def login_api(credenciales: LoginRequest):
+def iniciar_sesion_1(credenciales: LoginRequest):
     return logica_login(credenciales)
 
 
 @app.post("/api/auth/login", response_model=LoginResponse)
-def auth_login_api(credenciales: LoginRequest):
+def iniciar_sesion_2(credenciales: LoginRequest):
     return logica_login(credenciales)
 
 
-@app.post("/api/usuarios/fcm-token")
-def registrar_fcm_token_api(datos: FcmTokenRequest, db: Session = Depends(get_db)):
-    return guardar_fcm_token_usuario(
-        db=db,
-        usuario_id=datos.usuario_id,
-        fcm_token=datos.fcm_token,
-    )
+@app.post("/api/usuarios/fcm-token", response_model=GenericResponse)
+def endpoint_registrar_fcm_token(data: FcmTokenRequest, db: Session = Depends(get_db)):
+    res = guardar_fcm_token_usuario(db=db, usuario_id=data.usuario_id, fcm_token=data.fcm_token)
+    return GenericResponse(success=res["success"], message=res["message"])
 
 
 @app.get("/api/usuarios/{usuario_id}/saldo")
-def api_obtener_saldo(usuario_id: int, db: Session = Depends(get_db)):
+def endpoint_obtener_saldo_usuario(usuario_id: int, db: Session = Depends(get_db)):
     return obtener_saldo_usuario(db=db, usuario_id=usuario_id)
 
 
-@app.get("/api/usuarios/{usuario_id}/historial", response_model=List[TransaccionItem])
-def api_obtener_historial(usuario_id: int, db: Session = Depends(get_db)):
-    return obtener_historial_usuario(db=db, usuario_id=usuario_id)
-
-
-@app.post("/api/pasarela/recarga")
-def api_pasarela_recarga(datos: RecargaPasarelaRequest, db: Session = Depends(get_db)):
+@app.post("/api/recargas/webhook")
+def endpoint_recarga_webhook(data: RecargaWebhookRequest, db: Session = Depends(get_db)):
     return procesar_recarga_pasarela(
         db=db,
-        referencia=datos.referencia,
-        cedula=datos.cedula,
-        telefono=datos.telefono,
-        monto_raw=datos.monto,
-        descripcion=datos.descripcion,
-        payload_crudo=datos.payload_crudo,
+        referencia=data.referencia,
+        cedula=data.cedula,
+        telefono=data.telefono,
+        monto_raw=data.monto,
+        descripcion=data.descripcion,
+        payload_crudo=data.payload_crudo,
     )
 
 
 @app.post("/api/transferencias/internas")
-def api_transferencia_interna(datos: TransferenciaInternaRequest, db: Session = Depends(get_db)):
+def endpoint_transferencia_interna(data: TransferenciaInternaRequest, db: Session = Depends(get_db)):
     return transferir_saldo_interno(
         db=db,
-        usuario_origen_id=datos.usuario_origen_id,
-        ultimos_6_cuenta=datos.ultimos_6_cuenta,
-        cedula_destino=datos.cedula_destino,
-        telefono_destino=datos.telefono_destino,
-        monto_raw=datos.monto,
-        tipo=datos.tipo or "TRANSFERENCIA",
-        descripcion=datos.descripcion,
+        usuario_origen_id=data.usuario_origen_id,
+        ultimos_6_cuenta=data.ultimos_6_cuenta,
+        cedula_destino=data.cedula_destino,
+        telefono_destino=data.telefono_destino,
+        monto_raw=data.monto,
+        tipo=data.tipo,
+        descripcion=data.descripcion,
     )
 
 
 @app.post("/api/retiros/solicitar")
-def api_retiro_solicitar(datos: RetiroSolicitarRequest, db: Session = Depends(get_db)):
+def endpoint_solicitar_retiro(data: SolicitudRetiroRequest, db: Session = Depends(get_db)):
     return solicitar_retiro(
         db=db,
-        referencia=datos.referencia,
-        usuario_id=datos.usuario_id,
-        monto_raw=datos.monto,
-        descripcion=datos.descripcion,
+        referencia=data.referencia,
+        usuario_id=data.usuario_id,
+        monto_raw=data.monto,
+        descripcion=data.descripcion,
     )
 
 
 @app.post("/api/retiros/resolver")
-def api_retiro_resolver(datos: RetiroResolverRequest, db: Session = Depends(get_db)):
+def endpoint_resolver_retiro(data: ResolucionRetiroRequest, db: Session = Depends(get_db)):
     return resolver_retiro(
         db=db,
-        referencia=datos.referencia,
-        aprobado=datos.aprobado,
-        motivo=datos.motivo,
+        referencia=data.referencia,
+        aprobado=data.aprobado,
+        motivo=data.motivo,
     )
 
 
-@app.get("/")
-def root():
-    return {"status": "ok", "timestamp": datetime.utcnow().isoformat()}
+@app.get("/api/historial/{usuario_id}")
+def endpoint_historial_usuario(usuario_id: int, db: Session = Depends(get_db)):
+    return obtener_historial_usuario(db=db, usuario_id=usuario_id)
+
+
+@app.get("/api/usuarios/{usuario_id}/historial")
+def endpoint_historial_usuario_alias(usuario_id: int, db: Session = Depends(get_db)):
+    return obtener_historial_usuario(db=db, usuario_id=usuario_id)
