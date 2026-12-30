@@ -462,4 +462,5 @@ def transferir_saldo_interno(
     ced_limpia = _normalizar_cedula(cedula_destino)
     tel_limpio = _normalizar_telefono(telefono_destino)
 
-    if len(ult6_limpio) != 6 or not ced_limpia
+if len(ult6_limpio) != 6 or not ced_limpia:
+        raise ValueError("Referencia o cedula invalida")
