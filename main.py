@@ -1,6 +1,6 @@
 import os
 import random
-from typing import Optional, List, Dict, Any
+from typing import Any, Dict, List, Optional
 
 from bs4 import BeautifulSoup
 from fastapi import Depends, FastAPI, HTTPException
@@ -15,7 +15,9 @@ import urllib3
 
 from database import engine, ensure_fcm_column, get_db
 from ledger_service import (
+    conciliar_reporte_manual,
     guardar_fcm_token_usuario,
+    listar_reportes_no_conciliados,
     obtener_historial_usuario,
     obtener_saldo_usuario,
     procesar_recarga_pasarela,
@@ -116,6 +118,14 @@ class TasasBcvResponseModel(BaseModel):
     fecha: Optional[str] = ""
 
 
+class DatosPagoMovilResponse(BaseModel):
+    banco: str
+    codigo_banco: str
+    cedula: str
+    telefono: str
+    titular_instruccion: str
+
+
 class RecargaWebhookRequest(BaseModel):
     referencia: str
     cedula: str
@@ -123,6 +133,11 @@ class RecargaWebhookRequest(BaseModel):
     monto: float
     descripcion: Optional[str] = None
     payload_crudo: Optional[Dict[str, Any]] = None
+
+
+class ConciliarReporteRequest(BaseModel):
+    reporte_id: int
+    usuario_id: int
 
 
 class TransferenciaInternaRequest(BaseModel):
@@ -139,6 +154,7 @@ class SolicitudRetiroRequest(BaseModel):
     referencia: str
     usuario_id: int
     monto: float
+    comision: Optional[float] = 8.0
     descripcion: Optional[str] = None
 
 
@@ -405,6 +421,17 @@ def endpoint_obtener_saldo_usuario(usuario_id: int, db: Session = Depends(get_db
     return obtener_saldo_usuario(db=db, usuario_id=usuario_id)
 
 
+@app.get("/api/recargas/datos-pago-movil", response_model=DatosPagoMovilResponse)
+def obtener_datos_pago_movil():
+    return DatosPagoMovilResponse(
+        banco="Bancaribe",
+        codigo_banco="0114",
+        cedula="V30712545",
+        telefono="04242754819",
+        titular_instruccion="Realiza el Pago Móvil con estos datos y luego ingresa el monto y la referencia.",
+    )
+
+
 @app.post("/api/recargas/webhook")
 def endpoint_recarga_webhook(data: RecargaWebhookRequest, db: Session = Depends(get_db)):
     return procesar_recarga_pasarela(
@@ -416,6 +443,29 @@ def endpoint_recarga_webhook(data: RecargaWebhookRequest, db: Session = Depends(
         descripcion=data.descripcion,
         payload_crudo=data.payload_crudo,
     )
+
+
+@app.post("/api/pasarela/recarga")
+def endpoint_pasarela_recarga(data: RecargaWebhookRequest, db: Session = Depends(get_db)):
+    return procesar_recarga_pasarela(
+        db=db,
+        referencia=data.referencia,
+        cedula=data.cedula,
+        telefono=data.telefono,
+        monto_raw=data.monto,
+        descripcion=data.descripcion,
+        payload_crudo=data.payload_crudo,
+    )
+
+
+@app.get("/api/recargas/no-conciliadas")
+def endpoint_listar_no_conciliadas(estado: Optional[str] = None, db: Session = Depends(get_db)):
+    return listar_reportes_no_conciliados(db=db, estado=estado)
+
+
+@app.post("/api/recargas/conciliar")
+def endpoint_conciliar_reporte(data: ConciliarReporteRequest, db: Session = Depends(get_db)):
+    return conciliar_reporte_manual(db=db, reporte_id=data.reporte_id, usuario_id=data.usuario_id)
 
 
 @app.post("/api/transferencias/internas")
@@ -440,6 +490,7 @@ def endpoint_solicitar_retiro(data: SolicitudRetiroRequest, db: Session = Depend
         usuario_id=data.usuario_id,
         monto_raw=data.monto,
         descripcion=data.descripcion,
+        comision_raw=data.comision if data.comision is not None else 8.0,
     )
 
 

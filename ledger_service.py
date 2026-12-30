@@ -3,10 +3,11 @@ from decimal import Decimal, ROUND_HALF_UP
 import json
 import os
 import secrets
-from typing import Optional, Dict, Any, List
-from sqlalchemy.orm import Session
-from sqlalchemy.exc import IntegrityError
+from typing import Any, Dict, List, Optional
+
 from fastapi import HTTPException
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 try:
     import firebase_admin
@@ -16,7 +17,13 @@ except Exception:
     credentials = None
     messaging = None
 
-from models import Usuario, Transaccion, ReporteNoConciliado
+from hot_wallet_service import (
+    acreditar_recarga_hot_wallet,
+    crear_hold_salida,
+    hot_wallet_habilitada,
+    resolver_hold_salida,
+)
+from models import ReporteNoConciliado, Transaccion, Usuario
 
 COMISION_TRANSFERENCIA_BS = Decimal("8.00")
 CUENTA_COMISION_USERNAME = "su"
@@ -170,7 +177,7 @@ def procesar_recarga_pasarela(
     descripcion: Optional[str] = None,
     payload_crudo: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    ref = referencia.strip()
+    ref = (referencia or "").strip().upper()
     if not ref:
         raise HTTPException(status_code=400, detail="La referencia es obligatoria.")
     monto = a_monto(monto_raw)
@@ -181,6 +188,7 @@ def procesar_recarga_pasarela(
             "status": "duplicada",
             "message": "La referencia ya fue procesada anteriormente.",
             "transaccion_id": existente_tx.id,
+            "referencia": existente_tx.referencia,
             "estado": existente_tx.estado,
         }
 
@@ -190,6 +198,7 @@ def procesar_recarga_pasarela(
             "status": "ya_en_revision",
             "message": "La referencia ya se encuentra registrada en reportes no conciliados.",
             "reporte_id": existente_rep.id,
+            "referencia": existente_rep.referencia,
             "estado": existente_rep.estado,
         }
 
@@ -212,8 +221,8 @@ def procesar_recarga_pasarela(
     if not usuario_match:
         reporte = ReporteNoConciliado(
             referencia=ref,
-            cedula_reportada=cedula,
-            telefono_reportado=telefono,
+            cedula_reportada=(cedula or "").strip(),
+            telefono_reportado=(telefono or "").strip(),
             monto=monto,
             payload_crudo=payload_crudo,
             estado="PENDIENTE_REVISION",
@@ -230,11 +239,14 @@ def procesar_recarga_pasarela(
             "status": "no_conciliado",
             "message": "No se encontró coincidencia exacta de cédula y teléfono; enviado a revisión (Plan B).",
             "reporte_id": reporte.id,
+            "referencia": reporte.referencia,
             "estado": reporte.estado,
         }
 
     saldo_actual = Decimal(str(usuario_match.saldo_disponible or 0))
-    usuario_match.saldo_disponible = saldo_actual + monto
+    usuario_match.saldo_disponible = (saldo_actual + monto).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    desc_final = (descripcion or "").strip() or f"Recarga confirmada ref {ref}"
 
     tx = Transaccion(
         referencia=ref,
@@ -243,7 +255,7 @@ def procesar_recarga_pasarela(
         monto=monto,
         usuario_origen_id=None,
         usuario_destino_id=usuario_match.id,
-        descripcion=descripcion or f"Recarga confirmada ref {ref}",
+        descripcion=desc_final,
     )
 
     try:
@@ -254,6 +266,20 @@ def procesar_recarga_pasarela(
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="La referencia ya fue registrada.")
+
+    hot_wallet_resultado = None
+    if hot_wallet_habilitada():
+        try:
+            hot_wallet_resultado = acreditar_recarga_hot_wallet(
+                usuario_id=usuario_match.id,
+                numero_cuenta=usuario_match.numero_cuenta,
+                referencia=ref,
+                monto_raw=monto,
+                idempotency_key=f"RECARGA-{ref}",
+                metadata={"cedula": ced_buscada, "telefono": tel_buscado, "transaccion_id": tx.id},
+            )
+        except Exception as e:
+            print(f"[HOT_WALLET] Aviso acreditando recarga {ref}: {e}")
 
     fecha_str = (
         tx.fecha_hora.astimezone(timezone.utc).isoformat()
@@ -266,7 +292,7 @@ def procesar_recarga_pasarela(
         referencia=tx.referencia,
         monto=monto,
         remitente_nombre="Emy",
-        descripcion=tx.descripcion or f"Recarga confirmada ref {ref}",
+        descripcion=desc_final,
         fecha_hora=fecha_str,
         tipo="RECARGA",
     )
@@ -275,9 +301,125 @@ def procesar_recarga_pasarela(
         "status": "acreditado",
         "message": "Recarga acreditada exitosamente.",
         "transaccion_id": tx.id,
+        "referencia": tx.referencia,
         "usuario_id": usuario_match.id,
+        "monto": float(monto),
         "saldo_disponible": float(usuario_match.saldo_disponible),
         "saldo_bloqueado": float(usuario_match.saldo_bloqueado),
+        "hot_wallet": hot_wallet_resultado,
+    }
+
+
+def listar_reportes_no_conciliados(db: Session, estado: Optional[str] = None) -> List[Dict[str, Any]]:
+    query = db.query(ReporteNoConciliado)
+    if estado:
+        query = query.filter(ReporteNoConciliado.estado == estado.strip().upper())
+    reportes = query.order_by(ReporteNoConciliado.id.desc()).all()
+
+    return [
+        {
+            "id": r.id,
+            "referencia": r.referencia,
+            "cedula_reportada": r.cedula_reportada or "",
+            "telefono_reportado": r.telefono_reportado or "",
+            "monto": float(r.monto),
+            "estado": r.estado,
+            "usuario_asignado_id": r.usuario_asignado_id,
+            "fecha_hora": r.fecha_hora.isoformat() if r.fecha_hora else "",
+        }
+        for r in reportes
+    ]
+
+
+def conciliar_reporte_manual(db: Session, reporte_id: int, usuario_id: int) -> Dict[str, Any]:
+    reporte = (
+        db.query(ReporteNoConciliado)
+        .filter(ReporteNoConciliado.id == reporte_id)
+        .with_for_update()
+        .first()
+    )
+    if not reporte:
+        raise HTTPException(status_code=404, detail="Reporte no conciliado no encontrado.")
+
+    if reporte.estado == "CONCILIADO":
+        raise HTTPException(status_code=400, detail="El reporte ya fue conciliado anteriormente.")
+
+    if db.query(Transaccion).filter(Transaccion.referencia == reporte.referencia).first():
+        raise HTTPException(status_code=409, detail="Ya existe una transacción con esa referencia.")
+
+    usuario = (
+        db.query(Usuario)
+        .filter(Usuario.id == usuario_id, Usuario.es_oculta.is_(False))
+        .with_for_update()
+        .first()
+    )
+    if not usuario:
+        raise HTTPException(status_code=404, detail="Usuario destino no encontrado o inválido.")
+
+    monto = Decimal(str(reporte.monto)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    saldo_actual = Decimal(str(usuario.saldo_disponible or 0))
+    usuario.saldo_disponible = (saldo_actual + monto).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    tx = Transaccion(
+        referencia=reporte.referencia,
+        tipo="RECARGA",
+        estado="COMPLETADA",
+        monto=monto,
+        usuario_origen_id=None,
+        usuario_destino_id=usuario.id,
+        descripcion=f"Recarga conciliada manualmente ref {reporte.referencia}",
+    )
+    reporte.estado = "CONCILIADO"
+    reporte.usuario_asignado_id = usuario.id
+
+    try:
+        db.add(tx)
+        db.commit()
+        db.refresh(usuario)
+        db.refresh(tx)
+        db.refresh(reporte)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Conflicto al conciliar la referencia.")
+
+    hot_wallet_resultado = None
+    if hot_wallet_habilitada():
+        try:
+            hot_wallet_resultado = acreditar_recarga_hot_wallet(
+                usuario_id=usuario.id,
+                numero_cuenta=usuario.numero_cuenta,
+                referencia=reporte.referencia,
+                monto_raw=monto,
+                idempotency_key=f"RECARGA-{reporte.referencia}",
+                metadata={"reporte_id": reporte.id, "transaccion_id": tx.id, "conciliacion": "MANUAL"},
+            )
+        except Exception as e:
+            print(f"[HOT_WALLET] Aviso conciliando reporte {reporte.referencia}: {e}")
+
+    fecha_str = (
+        tx.fecha_hora.astimezone(timezone.utc).isoformat()
+        if tx.fecha_hora
+        else datetime.now(timezone.utc).isoformat()
+    )
+    enviar_notificacion_pago_fcm(
+        fcm_token=usuario.fcm_token,
+        transaccion_id=tx.id,
+        referencia=tx.referencia,
+        monto=monto,
+        remitente_nombre="Emy",
+        descripcion=tx.descripcion or "",
+        fecha_hora=fecha_str,
+        tipo="RECARGA",
+    )
+
+    return {
+        "status": "conciliado",
+        "message": "Reporte conciliado y saldo acreditado correctamente.",
+        "reporte_id": reporte.id,
+        "transaccion_id": tx.id,
+        "usuario_id": usuario.id,
+        "saldo_disponible": float(usuario.saldo_disponible),
+        "hot_wallet": hot_wallet_resultado,
     }
 
 
@@ -475,11 +617,14 @@ def solicitar_retiro(
     usuario_id: int,
     monto_raw: float | int | str | Decimal,
     descripcion: Optional[str] = None,
+    comision_raw: float | int | str | Decimal = COMISION_TRANSFERENCIA_BS,
 ) -> Dict[str, Any]:
-    ref = referencia.strip()
+    ref = (referencia or "").strip().upper()
     if not ref:
         raise HTTPException(status_code=400, detail="La referencia es obligatoria.")
     monto = a_monto(monto_raw)
+    comision = Decimal(str(comision_raw or "0.00")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    total_requerido = (monto + comision).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
     if db.query(Transaccion).filter(Transaccion.referencia == ref).first():
         raise HTTPException(status_code=409, detail="La referencia de retiro ya existe.")
@@ -496,11 +641,20 @@ def solicitar_retiro(
     disponible = Decimal(str(usuario.saldo_disponible or 0))
     bloqueado = Decimal(str(usuario.saldo_bloqueado or 0))
 
-    if disponible < monto:
-        raise HTTPException(status_code=400, detail="Saldo disponible insuficiente para el retiro.")
+    if disponible < total_requerido:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Fondos insuficientes: necesitas {total_requerido:.2f} Bs. "
+                f"({monto:.2f} Bs. de retiro + {comision:.2f} Bs. de comisión) "
+                f"y tienes {disponible:.2f} Bs. disponibles."
+            ),
+        )
 
-    usuario.saldo_disponible = disponible - monto
-    usuario.saldo_bloqueado = bloqueado + monto
+    usuario.saldo_disponible = (disponible - total_requerido).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    usuario.saldo_bloqueado = (bloqueado + total_requerido).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    desc_final = (descripcion or "").strip() or f"Solicitud de retiro por Pago Móvil ref {ref}"
 
     tx = Transaccion(
         referencia=ref,
@@ -509,7 +663,7 @@ def solicitar_retiro(
         monto=monto,
         usuario_origen_id=usuario.id,
         usuario_destino_id=None,
-        descripcion=descripcion or f"Solicitud de retiro ref {ref}",
+        descripcion=f"{desc_final} (Comisión: {comision:.2f} Bs.)",
     )
 
     try:
@@ -521,13 +675,31 @@ def solicitar_retiro(
         db.rollback()
         raise HTTPException(status_code=409, detail="Referencia duplicada.")
 
+    hot_wallet_hold = None
+    if hot_wallet_habilitada():
+        try:
+            hot_wallet_hold = crear_hold_salida(
+                usuario_id=usuario.id,
+                hold_ref=ref,
+                monto_retiro_raw=monto,
+                comision_raw=comision,
+                canal="PAGO_MOVIL",
+                idempotency_key=f"HOLD-{ref}",
+            )
+        except Exception as e:
+            print(f"[HOT_WALLET] Aviso creando HOLD {ref}: {e}")
+
     return {
         "status": "pendiente",
-        "message": "Retiro solicitado; monto bloqueado mientras se procesa la salida.",
+        "message": "Solicitud de retiro enviada; monto y comisión bloqueados mientras se procesa.",
         "transaccion_id": tx.id,
         "referencia": tx.referencia,
+        "monto_retiro": float(monto),
+        "comision": float(comision),
+        "total_bloqueado": float(total_requerido),
         "saldo_disponible": float(usuario.saldo_disponible),
         "saldo_bloqueado": float(usuario.saldo_bloqueado),
+        "hot_wallet": hot_wallet_hold,
     }
 
 
@@ -537,7 +709,7 @@ def resolver_retiro(
     aprobado: bool,
     motivo: Optional[str] = None,
 ) -> Dict[str, Any]:
-    ref = referencia.strip()
+    ref = referencia.strip().upper()
     tx = (
         db.query(Transaccion)
         .filter(Transaccion.referencia == ref, Transaccion.tipo == "RETIRO")
@@ -586,6 +758,13 @@ def resolver_retiro(
     db.refresh(usuario)
     db.refresh(tx)
 
+    hot_wallet_res = None
+    if hot_wallet_habilitada():
+        try:
+            hot_wallet_res = resolver_hold_salida(hold_ref=ref, aprobado=aprobado, motivo=motivo)
+        except Exception as e:
+            print(f"[HOT_WALLET] Aviso resolviendo HOLD {ref}: {e}")
+
     return {
         "status": estado_final.lower(),
         "message": mensaje,
@@ -594,6 +773,7 @@ def resolver_retiro(
         "estado": tx.estado,
         "saldo_disponible": float(usuario.saldo_disponible),
         "saldo_bloqueado": float(usuario.saldo_bloqueado),
+        "hot_wallet": hot_wallet_res,
     }
 
 
@@ -623,29 +803,4 @@ def obtener_historial_usuario(db: Session, usuario_id: int) -> List[Dict[str, An
     origen_ids = {m.usuario_origen_id for m in movimientos if m.usuario_origen_id is not None}
     mapa_origenes: Dict[int, str] = {}
     if origen_ids:
-        for u in db.query(Usuario).filter(Usuario.id.in_(origen_ids)).all():
-            mapa_origenes[u.id] = f"{u.nombre or ''} {u.apellido or ''}".strip() or u.username
-
-    resultado: List[Dict[str, Any]] = []
-    for m in movimientos:
-        if m.usuario_origen_id == usuario_id and m.usuario_destino_id != usuario_id:
-            direccion = "ENVIADO"
-            monto_mostrado = -abs(float(m.monto))
-        else:
-            direccion = "RECIBIDO"
-            monto_mostrado = abs(float(m.monto))
-
-        resultado.append(
-            {
-                "id": m.id,
-                "tipo": m.tipo,
-                "estado": m.estado,
-                "direccion": direccion,
-                "descripcion": m.descripcion or "",
-                "monto": monto_mostrado,
-                "fecha_hora": m.fecha_hora.isoformat() if m.fecha_hora else "",
-                "referencia": m.referencia,
-                "remitente_nombre": mapa_origenes.get(m.usuario_origen_id, "") if m.usuario_origen_id else "",
-            }
-        )
-    return resultado
+        for u in
