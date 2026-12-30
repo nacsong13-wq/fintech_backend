@@ -3,7 +3,7 @@ import random
 from typing import Any, Dict, List, Optional
 
 from bs4 import BeautifulSoup
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from passlib.context import CryptContext
 from pydantic import BaseModel
@@ -14,6 +14,13 @@ from supabase import Client, create_client
 import urllib3
 
 from database import engine, ensure_fcm_column, get_db
+from hot_wallet_service import (
+    acreditar_recarga_hot_wallet,
+    crear_hold_salida,
+    hot_wallet_habilitada,
+    resolver_hold_salida,
+    verificar_api_key_interna,
+)
 from ledger_service import (
     conciliar_reporte_manual,
     guardar_fcm_token_usuario,
@@ -29,7 +36,7 @@ from models import Base
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-app = FastAPI(title="Fintech App Backend", version="1.0.0")
+app = FastAPI(title="Fintech App Backend", version="1.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -164,6 +171,30 @@ class ResolucionRetiroRequest(BaseModel):
     motivo: Optional[str] = None
 
 
+class HotWalletCreditoRequest(BaseModel):
+    usuario_id: int
+    numero_cuenta: Optional[str] = None
+    referencia: str
+    monto: float
+    idempotency_key: str
+    metadata: Optional[Dict[str, Any]] = None
+
+
+class HotWalletHoldRequest(BaseModel):
+    usuario_id: int
+    hold_ref: str
+    monto_retiro: float
+    comision: float = 8.0
+    canal: str = "PAGO_MOVIL"
+    idempotency_key: str
+
+
+class HotWalletResolverHoldRequest(BaseModel):
+    hold_ref: str
+    aprobado: bool
+    motivo: Optional[str] = None
+
+
 def generar_numero_cuenta() -> str:
     sufijo = "".join([str(random.randint(0, 9)) for _ in range(8)])
     return f"0185-{sufijo[:4]}-{sufijo[4:]}"
@@ -184,7 +215,11 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 
 @app.get("/")
 def read_root():
-    return {"status": "online", "message": "API Fintech operando correctamente con SQLAlchemy"}
+    return {
+        "status": "online",
+        "message": "API Fintech operando correctamente con SQLAlchemy",
+        "hot_wallet_habilitada": hot_wallet_habilitada(),
+    }
 
 
 @app.get("/api/test-db")
@@ -499,6 +534,51 @@ def endpoint_resolver_retiro(data: ResolucionRetiroRequest, db: Session = Depend
     return resolver_retiro(
         db=db,
         referencia=data.referencia,
+        aprobado=data.aprobado,
+        motivo=data.motivo,
+    )
+
+
+@app.post("/internal/hot-wallet/credits")
+def endpoint_hot_wallet_credit(
+    data: HotWalletCreditoRequest,
+    x_internal_api_key: Optional[str] = Header(default=None),
+):
+    verificar_api_key_interna(x_internal_api_key)
+    return acreditar_recarga_hot_wallet(
+        usuario_id=data.usuario_id,
+        numero_cuenta=data.numero_cuenta,
+        referencia=data.referencia,
+        monto_raw=data.monto,
+        idempotency_key=data.idempotency_key,
+        metadata=data.metadata,
+    )
+
+
+@app.post("/internal/hot-wallet/holds/create")
+def endpoint_hot_wallet_hold_create(
+    data: HotWalletHoldRequest,
+    x_internal_api_key: Optional[str] = Header(default=None),
+):
+    verificar_api_key_interna(x_internal_api_key)
+    return crear_hold_salida(
+        usuario_id=data.usuario_id,
+        hold_ref=data.hold_ref,
+        monto_retiro_raw=data.monto_retiro,
+        comision_raw=data.comision,
+        canal=data.canal,
+        idempotency_key=data.idempotency_key,
+    )
+
+
+@app.post("/internal/hot-wallet/holds/resolve")
+def endpoint_hot_wallet_hold_resolve(
+    data: HotWalletResolverHoldRequest,
+    x_internal_api_key: Optional[str] = Header(default=None),
+):
+    verificar_api_key_interna(x_internal_api_key)
+    return resolver_hold_salida(
+        hold_ref=data.hold_ref,
         aprobado=data.aprobado,
         motivo=data.motivo,
     )
