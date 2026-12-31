@@ -475,4 +475,132 @@ def transferir_saldo_interno(
         raise HTTPException(status_code=404, detail="Usuario origen no encontrado.")
 
     saldo_origen = Decimal(str(usuario_origen.saldo_disponible or 0))
-    if saldo_origen < total_debito
+    if saldo_origen < total_debito_origen:
+        raise HTTPException(status_code=400, detail="Saldo insuficiente para cubrir monto y comisión.")
+
+    candidatos_destino = (
+        db.query(Usuario)
+        .filter(Usuario.numero_documento == ced_limpia, Usuario.es_oculta.is_(False))
+        .with_for_update()
+        .all()
+    )
+
+    usuario_destino: Optional[Usuario] = None
+    for u in candidatos_destino:
+        if u.id == usuario_origen.id:
+            continue
+        if _ultimos_6_digitos_cuenta(u.numero_cuenta) == ult6_limpio:
+            if not tel_limpio or _normalizar_telefono(u.celular) == tel_limpio:
+                usuario_destino = u
+                break
+
+    if not usuario_destino:
+        raise HTTPException(status_code=404, detail="Usuario destino no encontrado.")
+
+    ref = _generar_token_trf("TRF")
+    desc_final = (descripcion or "").strip() or f"Transferencia interna ref {ref}"
+
+    hold_id: Optional[str] = None
+    if hot_wallet_habilitada():
+        hold_res = crear_hold_salida(
+            usuario_id=usuario_origen.id,
+            numero_cuenta=usuario_origen.numero_cuenta,
+            referencia=ref,
+            monto_raw=total_debito_origen,
+            idempotency_key=f"HOLD-{ref}",
+            metadata={
+                "destino_usuario_id": usuario_destino.id,
+                "monto": str(monto),
+                "comision": str(comision),
+            },
+        )
+        hold_id = hold_res.get("hold_id") if isinstance(hold_res, dict) else None
+
+    usuario_origen.saldo_disponible = (saldo_origen - total_debito_origen).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+
+    saldo_destino = Decimal(str(usuario_destino.saldo_disponible or 0))
+    usuario_destino.saldo_disponible = (saldo_destino + monto).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+
+    cuenta_comision = (
+        db.query(Usuario)
+        .filter(Usuario.username == CUENTA_COMISION_USERNAME)
+        .with_for_update()
+        .first()
+    )
+    if cuenta_comision and comision > Decimal("0.00"):
+        saldo_com = Decimal(str(cuenta_comision.saldo_disponible or 0))
+        cuenta_comision.saldo_disponible = (saldo_com + comision).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+
+    tx = Transaccion(
+        referencia=ref,
+        tipo=(tipo or "TRANSFERENCIA").strip().upper(),
+        estado="COMPLETADA",
+        monto=monto,
+        usuario_origen_id=usuario_origen.id,
+        usuario_destino_id=usuario_destino.id,
+        descripcion=desc_final,
+    )
+
+    try:
+        db.add(tx)
+        db.commit()
+        db.refresh(usuario_origen)
+        db.refresh(usuario_destino)
+        db.refresh(tx)
+    except IntegrityError:
+        db.rollback()
+        if hold_id:
+            _sincronizar_hot_wallet_seguro(
+                f"hold_cancelar:{ref}",
+                lambda: resolver_hold_salida(hold_id=hold_id, accion="CANCELAR"),
+            )
+        raise HTTPException(status_code=409, detail="Conflicto al registrar la transferencia.")
+
+    hot_wallet_resultado: Optional[Dict[str, Any]] = None
+    if hold_id:
+        hot_wallet_resultado = _sincronizar_hot_wallet_seguro(
+            f"hold_confirmar:{ref}",
+            lambda: resolver_hold_salida(hold_id=hold_id, accion="CONFIRMAR"),
+        )
+
+    fecha_str = (
+        tx.fecha_hora.astimezone(timezone.utc).isoformat()
+        if tx.fecha_hora
+        else datetime.now(timezone.utc).isoformat()
+    )
+    remitente_nombre = (
+        getattr(usuario_origen, "nombre_completo", None)
+        or getattr(usuario_origen, "username", None)
+        or "Usuario Emy"
+    )
+    enviar_notificacion_pago_fcm(
+        fcm_token=usuario_destino.fcm_token,
+        transaccion_id=tx.id,
+        referencia=tx.referencia,
+        monto=monto,
+        remitente_nombre=remitente_nombre,
+        descripcion=desc_final,
+        fecha_hora=fecha_str,
+        tipo=tx.tipo,
+    )
+
+    return {
+        "status": "completada",
+        "message": "Transferencia realizada exitosamente.",
+        "transaccion_id": tx.id,
+        "referencia": tx.referencia,
+        "usuario_origen_id": usuario_origen.id,
+        "usuario_destino_id": usuario_destino.id,
+        "monto": float(monto),
+        "comision": float(comision),
+        "total_debito_origen": float(total_debito_origen),
+        "saldo_origen_disponible": float(usuario_origen.saldo_disponible),
+        "saldo_destino_disponible": float(usuario_destino.saldo_disponible),
+        "hot_wallet": hot_wallet_resultado,
+    }
