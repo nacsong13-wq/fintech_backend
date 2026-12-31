@@ -461,6 +461,5 @@ def transferir_saldo_interno(
     ult6_limpio = "".join(ch for ch in (ultimos_6_cuenta or "") if ch.isdigit())
     ced_limpia = _normalizar_cedula(cedula_destino)
     tel_limpio = _normalizar_telefono(telefono_destino)
-
-    if len(ult6_limpio) != 6 or not ced_limpia:
-        raise ValueError("Referencia o cedula invalida")
+if len(ult6_limpio) != 6 or not ced_limpia:
+        raise HTTPException(status_code=400, detail="Referencia o cédula inválida.")
